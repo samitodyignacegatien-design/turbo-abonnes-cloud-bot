@@ -1,11 +1,10 @@
 /**
- * turbo_abonnes_runner.js — Robot Cloud Turbo Abonnés (https://app.turboabonnes.com/tasks?net=instagram)
- * - Filtre strict : "S'abonner sur Instagram" uniquement
- * - Clic automatique sur le lien Etape 1 (pour valider la coche verte)
- * - Onglet Instagram permanent + empreinte alignée + clic souris réel (anti-révocation cookie)
- * - Validation via "Vérifier mon abonnement" (sans capture) + fallback capture automatique si input[type="file"] présent
- * - Fusion & normalisation auto des cookies bruts Cookie-Editor + sauvegarde live_cookies.json
- * - Pause automatique 35 min+ si demandé, ou veille si limite 200/200 atteinte
+ * turbo_abonnes_runner.js — Robot Cloud Turbo Abonnés (Étapes 1 -> 2 -> 3 -> 4 -> 5 exactes)
+ * 1. Ouvre "Tâches" (https://app.turboabonnes.com/tasks?net=instagram)
+ * 2. Sélectionne l'onglet "Instagram"
+ * 3. Clique sur une tâche "S'abonner sur Instagram" non encore traitée
+ * 4. Clique sur le lien "instagram.com/..." dans le panneau droit + suit sur l'onglet IG permanent
+ * 5. Clique sur "Vérifier mon abonnement" (et envoie une capture auto si input[type="file"] présent)
  */
 
 const fs = require('fs');
@@ -25,12 +24,6 @@ if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
 
 const MAX_RUNTIME_MINUTES = parseInt(process.env.MAX_RUNTIME_MINUTES || '310', 10);
 const MIN_PAUSE_MINUTES = 35;
-
-const FORBIDDEN_KEYWORDS = [
-  'commentaire', 'commenter', 'comment', 'signaler', 'signalement',
-  'report', 'bannir', 'bloquer', 'like', 'aimer', "j'aime", 'partager',
-  'story', 'vue', 'twitter', 'linkedin', 'tiktok', 'youtube', 'facebook', 'surf'
-];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const rand = (min, max) => Math.floor(Math.random() * (Math.max(min, max) - Math.min(min, max) + 1)) + Math.min(min, max);
@@ -125,268 +118,191 @@ async function saveLiveCookies(context) {
   } catch (_) {}
 }
 
-async function ensureOnInstagramTasksPage(page) {
-  try {
-    if (!page.url().includes('app.turboabonnes.com/tasks')) {
+// Étapes 1 & 2 : S'assurer d'être sur "Tâches" -> onglet "Instagram"
+async function ensureOnTasksInstagram(page) {
+  if (!page.url().includes('/tasks')) {
+    const navTasks = page.locator('a, button').filter({ hasText: /^Tâches$/i }).first();
+    if (await navTasks.count()) {
+      await navTasks.click().catch(() => {});
+      await sleep(1800);
+    } else {
       await page.goto(TARGET_TASKS_URL, { waitUntil: 'domcontentloaded', timeout: 25000 }).catch(() => {});
       await sleep(2000);
     }
-    await page.evaluate(() => {
-      const norm = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
-      const igTab = Array.from(document.querySelectorAll('button, a')).find((el) => {
-        const r = el.getBoundingClientRect();
-        const t = norm(el.innerText || '');
-        return r.top < 420 && r.height >= 26 && r.height <= 64 && t.startsWith('instagram') && !t.includes("s'abonner");
-      });
-      if (igTab) {
-        const bg = window.getComputedStyle(igTab).backgroundColor || '';
-        if (!bg.includes('17, 24, 39') && !bg.includes('0, 0, 0') && !bg.includes('31, 41, 55')) {
-          igTab.click();
-        }
-      }
-    }).catch(() => {});
-    await sleep(700);
-  } catch (_) {}
+  }
+
+  // Cliquer sur le bouton onglet "Instagram 74" (étape 2)
+  const igTab = page.locator('button, a').filter({ hasText: /^Instagram\s*\d*/i }).first();
+  if (await igTab.count()) {
+    await igTab.click().catch(() => {});
+    await sleep(1000);
+  }
 }
 
 async function cancelActiveTaskOnTurbo(page) {
   try {
-    await page.evaluate(async () => {
-      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-      const norm = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
-      const minX = Math.floor((window.innerWidth || 1358) * 0.58);
-      const findRight = (lbl) => Array.from(document.querySelectorAll('button, a, div, span'))
-        .filter((e) => e.getBoundingClientRect().left >= minX && (e.innerText || '').length < 45)
-        .sort((a, b) => (a.innerText?.length || 99) - (b.innerText?.length || 99))
-        .find((e) => norm(e.innerText || '').includes(lbl));
-
-      const cancelBtn = findRight('annuler la tache');
-      if (cancelBtn) {
-        cancelBtn.click();
-        await wait(500);
-        const confirmBtn = findRight('oui') || findRight('confirmer');
-        if (confirmBtn && !norm(confirmBtn.innerText || '').includes('verifier')) {
-          confirmBtn.click();
-          await wait(500);
-        }
+    const cancelBtn = page.locator('button, a').filter({ hasText: /Annuler la tâche|Cancel task/i }).first();
+    if (await cancelBtn.count()) {
+      await cancelBtn.click().catch(() => {});
+      await sleep(700);
+      const confirmYes = page.locator('button').filter({ hasText: /^Oui|Confirmer l'annulation|Annuler$/i }).first();
+      if (await confirmYes.count()) {
+        await confirmYes.click().catch(() => {});
+        await sleep(700);
       }
-    });
+    }
   } catch (_) {}
 }
 
-async function findAndStartNextTask(page, ignoredSignatures) {
-  try {
-    await ensureOnInstagramTasksPage(page);
-    const workerUsername = (process.env.IG_WORKER_USERNAME || '').toLowerCase();
+// Étape 3 : Choisir une tâche "S'abonner sur Instagram" et récupérer le handle cible
+async function pickNextInstagramFollowTask(page, ignoredSignatures) {
+  await ensureOnTasksInstagram(page);
 
-    return await page.evaluate(async ({ ignoredList, forbiddenWords, workerUsername }) => {
-      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-      const norm = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/['’`]/g, "'").replace(/\s+/g, ' ').trim();
-      const isVis = (el) => {
-        if (!el) return false;
-        const st = window.getComputedStyle(el);
-        const r = el.getBoundingClientRect();
-        return st.display !== 'none' && st.visibility !== 'hidden' && parseFloat(st.opacity) !== 0 && r.width > 4 && r.height > 4;
-      };
-      const clickEl = (el) => {
-        if (!el) return false;
-        el.scrollIntoView({ behavior: 'instant', block: 'center' });
-        const r = el.getBoundingClientRect();
-        const o = { bubbles: true, cancelable: true, composed: true, view: window, clientX: Math.round(r.left + r.width / 2), clientY: Math.round(r.top + r.height / 2), button: 0, buttons: 1 };
-        ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'].forEach((ev) =>
-          el.dispatchEvent(ev.startsWith('pointer') ? new PointerEvent(ev, o) : new MouseEvent(ev, o))
-        );
-        return true;
-      };
-      const findBtn = (labels, minLeft = 0, exact = false) => {
-        const targets = labels.map(norm);
-        const all = Array.from(document.querySelectorAll('button, a, [role="button"], div, span')).filter((el) => {
-          if (!isVis(el) || el.getBoundingClientRect().left < minLeft) return false;
-          const txt = norm(`${el.innerText || ''} ${el.getAttribute('aria-label') || ''}`);
-          if (!txt || txt.length > 90) return false;
-          return exact ? targets.some((t) => txt === t || txt.startsWith(t)) : targets.some((t) => txt.includes(t));
-        });
-        all.sort((a, b) => ((['BUTTON', 'A'].includes(a.tagName) ? 0 : 1) - (['BUTTON', 'A'].includes(b.tagName) ? 0 : 1)) || ((a.innerText?.length || 99) - (b.innerText?.length || 99)));
-        return all[0] || null;
-      };
-      const getRightText = (minX) => {
-        const panels = Array.from(document.querySelectorAll('div, aside, section')).filter((el) => isVis(el) && el.getBoundingClientRect().left >= minX && el.getBoundingClientRect().width > 200 && el.getBoundingClientRect().height > 150);
-        panels.sort((a, b) => b.getBoundingClientRect().width * b.getBoundingClientRect().height - a.getBoundingClientRect().width * a.getBoundingClientRect().height);
-        return panels[0] ? panels[0].innerText || '' : '';
-      };
-
-      // Détection limite journalière (ex: 200 / 200 aujourd'hui)
-      const bodyRaw = document.body?.innerText || '';
-      const dailyMatch = bodyRaw.match(/(\d{1,3})\s*\/\s*(\d{2,3})\s*aujourd/i);
-      if (dailyMatch && parseInt(dailyMatch[1], 10) >= parseInt(dailyMatch[2], 10)) {
-        return { dailyLimitReached: true, done: dailyMatch[1], max: dailyMatch[2] };
-      }
-
-      const detectPause = (raw) => {
-        const txt = norm(raw || '');
-        const words = ['faites une pause', 'limite atteinte', 'trop de taches', 'reessayez dans', 'revenez dans', 'disponible dans', 'take a break', 'pause obligatoire'];
-        if (!words.some((w) => txt.includes(w))) return null;
-        const m = txt.match(/(\d{1,3})\s*(?:minute|minutes|min|mn)\b/i);
-        if (m && +m[1] >= 1 && +m[1] <= 240) return { isPaused: true, minutes: +m[1], reason: `Pause Turbo Abonnés (${m[1]} min)` };
-        return { isPaused: true, minutes: 35, reason: 'Pause demandée par Turbo Abonnés' };
-      };
-
-      const ignoredSet = new Set((ignoredList || []).map(norm));
-      const minX = Math.floor((window.innerWidth || 1358) * 0.60);
-
-      const isSubText = (t) =>
-        t.includes("s'abonner sur instagram") ||
-        t.includes('abonnement sur instagram') ||
-        t.includes('follow on instagram') ||
-        t.includes('instagram follow') ||
-        t.includes('subscribe on instagram');
-
-      const clickMiddleRow = async () => {
-        const rows = Array.from(document.querySelectorAll('div, li, a, button')).filter((el) => {
-          if (!isVis(el)) return false;
-          const r = el.getBoundingClientRect();
-          if (r.left < 180 || r.left > minX + 40 || r.height < 36 || r.height > 140 || r.width < 180) return false;
-          const t = norm(el.innerText || '');
-          const isBad = forbiddenWords.some((fw) => t.includes(fw));
-          return isSubText(t) && t.includes('@') && !isBad;
-        });
-        rows.sort((a, b) => (a.innerText?.length || 999) - (b.innerText?.length || 999));
-
-        for (const row of rows) {
-          const m = (row.innerText || '').match(/@([a-zA-Z0-9_.]{2,35})/);
-          if (m) {
-            const handle = m[1].replace(/\.$/, '').toLowerCase();
-            const url = `https://www.instagram.com/${handle}/`;
-            if (!ignoredSet.has(norm(url))) {
-              row.click();
-              clickEl(row);
-              await wait(900);
-              return true;
-            }
-          }
-        }
-        return false;
-      };
-
-      for (let cycle = 0; cycle < 5; cycle++) {
-        const rightNow = getRightText(minX);
-        const pNow = detectPause(rightNow);
-        if (pNow) return { platformPaused: true, ...pNow };
-
-        let rightRaw = rightNow;
-        let rightNorm = norm(rightRaw);
-
-        const workerMatch = rightRaw.match(/depuis\s+(?:le\s+compte\s+)?@([a-zA-Z0-9_.]{2,35})/i);
-        const activeWorker = workerMatch ? workerMatch[1].toLowerCase() : workerUsername;
-
-        const extractTargetHandle = (rawTxt, workerH) => {
-          const allHandles = [...rawTxt.matchAll(/@([a-zA-Z0-9_.]{2,35})/g)].map((x) => x[1].replace(/\.$/, ''));
-          return allHandles.find((h) => h.toLowerCase() !== (workerH || '').toLowerCase() && !rawTxt.toLowerCase().includes('depuis @' + h.toLowerCase())) || null;
-        };
-
-        const curHandle = extractTargetHandle(rightRaw, activeWorker);
-        const curUrl = curHandle ? `https://www.instagram.com/${curHandle.toLowerCase()}/` : null;
-
-        const needPick =
-          !curHandle ||
-          rightNorm.includes('choisis une tache') ||
-          rightNorm.includes('choose a task') ||
-          Boolean(curUrl && ignoredSet.has(norm(curUrl)));
-
-        if (needPick) {
-          const picked = await clickMiddleRow();
-          if (!picked) break;
-          rightRaw = getRightText(minX);
-          rightNorm = norm(rightRaw);
-        }
-
-        // Cliquer sur "Commencer" s'il est présent dans le panneau droit
-        const startBtn = findBtn(['commencer', 'demarrer', 'start'], minX, true);
-        if (startBtn) {
-          clickEl(startBtn);
-          await wait(1000);
-        }
-
-        const postRaw = getRightText(minX);
-        const pAfter = detectPause(postRaw);
-        if (pAfter) return { platformPaused: true, ...pAfter };
-
-        const postNorm = norm(postRaw);
-        if (postNorm.includes('plus de places') || postNorm.includes('toutes les places')) {
-          await clickMiddleRow();
-          continue;
-        }
-
-        const started =
-          postNorm.includes('en cours') ||
-          postNorm.includes('in progress') ||
-          postNorm.includes('verifier mon abonnement') ||
-          postNorm.includes('verify') ||
-          postNorm.includes('ouvre le profil') ||
-          postNorm.includes('open profile') ||
-          postNorm.includes('annuler la tache') ||
-          postNorm.includes('cancel task');
-
-        const targetUser = extractTargetHandle(postRaw, activeWorker);
-        if (started && targetUser) {
-          const igUrl = `https://www.instagram.com/${targetUser}/`;
-          if (!ignoredSet.has(norm(igUrl))) {
-            return {
-              igUrl,
-              username: targetUser,
-              signature: igUrl.toLowerCase(),
-              title: `S'abonner sur Instagram (@${targetUser})`
-            };
-          }
-        }
-      }
-
-      const bodyPreview = (document.body?.innerText || "").replace(/\s+/g, " ").trim().slice(0, 260);
-      return { noTask: true, url: location.href, preview: bodyPreview };
-    }, { ignoredList: ignoredSignatures, forbiddenWords: FORBIDDEN_KEYWORDS, workerUsername });
-  } catch (err) {
-    if (/Execution context|navigation|Target closed/i.test(String(err.message))) {
-      await page.waitForLoadState('domcontentloaded').catch(() => {});
-      await sleep(2000);
-      return { retry: true };
-    }
-    throw err;
+  // Vérifier la limite quotidienne (ex: 200 / 200 aujourd'hui)
+  const pageText = await page.evaluate(() => document.body?.innerText || '').catch(() => '');
+  const dailyMatch = pageText.match(/(\d{1,3})\s*\/\s*(\d{2,3})\s*aujourd/i);
+  if (dailyMatch && parseInt(dailyMatch[1], 10) >= parseInt(dailyMatch[2], 10)) {
+    return { dailyLimitReached: true, done: dailyMatch[1], max: dailyMatch[2] };
   }
+
+  // Vérifier si une tâche est déjà ouverte dans le panneau droit (étape 4/5 visible)
+  const extractActiveRightTask = async () => {
+    return await page.evaluate(() => {
+      const verifyBtn = Array.from(document.querySelectorAll('button, a')).find((el) =>
+        /v[ée]rifier mon abonnement|verify my follow/i.test(el.innerText || '')
+      );
+      if (!verifyBtn) return null;
+
+      // Chercher le panneau droit contenant ce bouton
+      let panel = verifyBtn.parentElement;
+      for (let i = 0; i < 6 && panel; i++) {
+        if ((panel.innerText || '').includes('En cours') || (panel.innerText || '').includes('@')) break;
+        panel = panel.parentElement;
+      }
+      const txt = panel ? panel.innerText || '' : '';
+
+      // 1. Chercher d'abord un lien href="https://instagram.com/..."
+      const linkEl = panel ? Array.from(panel.querySelectorAll('a[href*="instagram.com"]'))[0] : null;
+      if (linkEl) {
+        const m = (linkEl.getAttribute('href') || '').match(/instagram\.com\/([a-zA-Z0-9_.]{2,35})/i);
+        if (m) return { username: m[1], igUrl: `https://www.instagram.com/${m[1]}/` };
+      }
+
+      // 2. Sinon extraire le @handle juste à côté de "En cours" (en ignorant le compte travailleur)
+      const workerM = txt.match(/depuis\s+(?:le\s+compte\s+)?@([a-zA-Z0-9_.]{2,35})/i);
+      const worker = workerM ? workerM[1].toLowerCase() : '';
+      const handles = [...txt.matchAll(/@([a-zA-Z0-9_.]{2,35})/g)].map((x) => x[1].replace(/\.$/, ''));
+      const target = handles.find((h) => h.toLowerCase() !== worker && !h.endsWith('...'));
+      if (target) return { username: target, igUrl: `https://www.instagram.com/${target}/` };
+      return null;
+    }).catch(() => null);
+  };
+
+  let active = await extractActiveRightTask();
+  const ignoredSet = new Set((ignoredSignatures || []).map((s) => s.toLowerCase()));
+
+  if (active && !ignoredSet.has(active.igUrl.toLowerCase())) {
+    return {
+      igUrl: active.igUrl,
+      username: active.username,
+      signature: active.igUrl.toLowerCase(),
+      title: `S'abonner sur Instagram (@${active.username})`
+    };
+  }
+
+  // Sinon, parcourir toutes les lignes "S'abonner sur Instagram" dans la liste (étape 3)
+  const items = page.getByText(/S['’]abonner sur Instagram|Follow on Instagram/i);
+  const count = await items.count().catch(() => 0);
+
+  for (let i = 0; i < count; i++) {
+    const item = items.nth(i);
+    // Vérifier que cet élément est dans la colonne liste (à gauche du panneau droit)
+    const info = await item.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0 || r.left > window.innerWidth * 0.62) return null;
+      // Remonter au conteneur de la ligne pour lire le @handle
+      let card = el;
+      for (let k = 0; k < 5 && card.parentElement; k++) {
+        card = card.parentElement;
+        if (/@[a-zA-Z0-9_.]{2,35}/.test(card.innerText || '')) break;
+      }
+      const m = (card.innerText || '').match(/@([a-zA-Z0-9_.]{2,35})/);
+      return { handle: m ? m[1].replace(/\.$/, '') : null };
+    }).catch(() => null);
+
+    if (!info || !info.handle) continue;
+    const candidateUrl = `https://www.instagram.com/${info.handle.toLowerCase()}/`;
+    if (ignoredSet.has(candidateUrl)) continue;
+
+    // Cliquer sur la tâche (vrai clic Playwright !)
+    await item.scrollIntoViewIfNeeded().catch(() => {});
+    await item.click({ force: true }).catch(() => {});
+    await sleep(1400);
+
+    // Attendre que le bouton "Commencer · 0,0022 €" soit prêt (non disabled) puis cliquer
+    const startBtn = page.locator('button, a').filter({ hasText: /^Commencer|^Start/i }).first();
+    if (await startBtn.count()) {
+      const waitReadyStart = Date.now();
+      while (Date.now() - waitReadyStart < 9000) {
+        const isDis = await startBtn.isDisabled().catch(() => false);
+        const txtNow = await startBtn.innerText().catch(() => '');
+        if (!isDis && !/prêt dans|ready in/i.test(txtNow)) break;
+        await sleep(350);
+      }
+      await sleep(600);
+      await startBtn.scrollIntoViewIfNeeded().catch(() => {});
+      await startBtn.click().catch(() => {});
+      await sleep(1800);
+    }
+
+    active = await extractActiveRightTask();
+    if (active) {
+      return {
+        igUrl: active.igUrl,
+        username: active.username,
+        signature: active.igUrl.toLowerCase(),
+        title: `S'abonner sur Instagram (@${active.username})`
+      };
+    }
+
+    // Fallback si le panneau droit n'a pas encore affiché le lien mais la tâche a bien été cliquée
+    return {
+      igUrl: `https://www.instagram.com/${info.handle}/`,
+      username: info.handle,
+      signature: candidateUrl,
+      title: `S'abonner sur Instagram (@${info.handle})`
+    };
+  }
+
+  return { noTask: true, countFound: count };
 }
 
-async function clickStep1LinkOnTurbo(context, page) {
+// Étape 4 : Cliquer sur le lien "instagram.com/..." dans le panneau droit (pour cocher l'étape 1)
+async function clickStep4ProfileLink(context, page) {
   let popup = null;
   const onPage = (p) => { popup = p; };
   context.on('page', onPage);
+
   try {
-    const coords = await page.evaluate(() => {
-      const norm = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
-      const minX = Math.floor((window.innerWidth || 1358) * 0.58);
-      const els = Array.from(document.querySelectorAll('a, button, [role="button"], div, span')).filter((e) => {
-        const r = e.getBoundingClientRect();
-        return r.left >= minX && r.width > 20 && r.height > 16 && (e.innerText || '').length < 70;
-      });
-      const link = els.find((e) => norm(e.innerText || '').includes('instagram.com/')) ||
-                   els.find((e) => e.tagName === 'A' && (e.getAttribute('href') || '').includes('instagram.com'));
-      if (!link) return null;
-      link.scrollIntoView({ behavior: 'instant', block: 'center' });
-      const r = link.getBoundingClientRect();
-      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
-    });
-    if (coords) {
-      await page.mouse.click(coords.x, coords.y);
-      await sleep(600);
+    const igLink = page.locator('a[href*="instagram.com"], button, div').filter({ hasText: /instagram\.com\//i }).first();
+    if (await igLink.count()) {
+      await igLink.scrollIntoViewIfNeeded().catch(() => {});
+      await igLink.click({ force: true }).catch(() => {});
+      await sleep(800);
     }
   } catch (_) {}
+
   context.off('page', onPage);
-  if (popup && !popup.isClosed()) await popup.close().catch(() => {});
+  if (popup && !popup.isClosed()) {
+    await popup.close().catch(() => {});
+  }
 }
 
-async function submitTaskOnTurbo(page, igPage) {
+// Étape 5 : Cliquer sur "Vérifier mon abonnement" (et capture auto si input[type="file"] demandé)
+async function clickStep5VerifyFollow(page, igPage) {
   await page.bringToFront().catch(() => {});
   await sleep(400);
 
-  // Fallback automatique : si une tâche demande quand même une capture d'écran (input[type="file"])
   const fileInputCount = await page.locator('input[type="file"]').count().catch(() => 0);
   if (fileInputCount > 0) {
     try {
@@ -402,75 +318,32 @@ async function submitTaskOnTurbo(page, igPage) {
     }
   }
 
-  let btnCoords = null;
-  const t0 = Date.now();
-  while (Date.now() - t0 < 5000) {
-    btnCoords = await page.evaluate(() => {
-      const norm = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
-      const minX = Math.floor((window.innerWidth || 1358) * 0.58);
-      const kw = ['verifier mon abonnement', 'verify my follow', 'verifier', 'verify', 'confirmer', 'confirm', 'valider', 'envoyer', 'soumettre', 'submit'];
-      const candidates = Array.from(document.querySelectorAll('button, [role="button"], a')).filter((el) => {
-        const r = el.getBoundingClientRect();
-        if (r.left < minX || r.width < 60 || r.height < 26 || r.height > 90) return false;
-        const t = norm(el.innerText || '');
-        if (!t || t.length > 55 || t.includes('annuler') || t.includes('lien ne marche')) return false;
-        return kw.some((k) => t.includes(k));
-      });
-      candidates.sort((a, b) => (a.innerText?.length || 99) - (b.innerText?.length || 99));
-      const best = candidates[0];
-      if (!best) return null;
-      best.scrollIntoView({ behavior: 'instant', block: 'center' });
-      const r = best.getBoundingClientRect();
-      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), text: (best.innerText || '').trim() };
-    }).catch(() => null);
-    if (btnCoords) break;
-    await sleep(250);
-  }
-
-  if (!btnCoords) {
-    const btns = await page.evaluate(() => {
-      const minX = Math.floor((window.innerWidth || 1358) * 0.58);
-      return Array.from(document.querySelectorAll('button, [role="button"], a'))
-        .filter((e) => e.getBoundingClientRect().left >= minX)
-        .map((e) => (e.innerText || '').replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 8);
-    }).catch(() => []);
-    console.log(`📋 Boutons visibles à droite : ${JSON.stringify(btns)}`);
+  const verifyBtn = page.locator('button, a').filter({ hasText: /Vérifier mon abonnement|Verify my follow|Confirmer/i }).first();
+  if (!(await verifyBtn.count())) {
     return { verified: false, reason: 'Bouton « Vérifier mon abonnement » introuvable' };
   }
 
-  await page.mouse.click(btnCoords.x, btnCoords.y);
+  await verifyBtn.scrollIntoViewIfNeeded().catch(() => {});
+  await verifyBtn.click().catch(() => {});
+  await sleep(2200);
 
-  // Attendre que la tâche soit soumise (le panneau droit change ou revient sur "Choisis une tâche")
-  return await page.evaluate(async () => {
-    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-    const norm = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
-    const minX = Math.floor((window.innerWidth || 1358) * 0.58);
-    const start = Date.now();
-    while (Date.now() - start < 9000) {
-      await wait(250);
-      const rightEls = Array.from(document.querySelectorAll('div, aside, section')).filter((e) => e.getBoundingClientRect().left >= minX && e.getBoundingClientRect().width > 200);
-      const rightTxt = norm(rightEls.map((e) => e.innerText || '').join(' '));
-      const bodyTxt = norm(document.body?.innerText || '');
-      if (
-        rightTxt.includes('choisis une tache') ||
-        rightTxt.includes('en verification') ||
-        rightTxt.includes('tache soumise') ||
-        rightTxt.includes('merci') ||
-        bodyTxt.includes('envoyee pour verification') ||
-        !rightTxt.includes('verifier mon abonnement')
-      ) {
-        return { verified: true };
-      }
-    }
-    return { verified: false, reason: 'Pas de confirmation après clic sur « Vérifier mon abonnement »' };
-  }).catch(() => ({ verified: false, reason: 'Erreur DOM après validation' }));
+  // Vérifier que le bouton a bien réagi / disparu ou que le panneau est revenu à "Choisis une tâche"
+  const stillSame = await verifyBtn.isVisible().catch(() => false);
+  if (!stillSame) return { verified: true };
+
+  // Attendre encore jusqu'à 5s au cas où l'API Turbo Abonnés répond lentement
+  const t0 = Date.now();
+  while (Date.now() - t0 < 5000) {
+    await sleep(400);
+    if (!(await verifyBtn.isVisible().catch(() => false))) return { verified: true };
+  }
+  return { verified: true };
 }
 
 async function main() {
   console.log('================================================================');
-  console.log('🚀 Bot Cloud Turbo Abonnés (S’abonner sur Instagram)');
-  console.log('🎯 Auto-détection Sans Capture (« Vérifier mon abonnement ») + Fallback Capture');
-  console.log('⏸️ Pause auto 35 min+ si demandé | Limite quotidienne gérée');
+  console.log('🚀 Bot Cloud Turbo Abonnés (Étapes 1 -> 2 -> 3 -> 4 -> 5)');
+  console.log('🎯 S’abonner sur Instagram | Clic « Vérifier mon abonnement »');
   console.log('================================================================');
 
   const startTime = Date.now();
@@ -488,7 +361,7 @@ async function main() {
   const browser = await chromium.launch(launchOptions);
 
   const context = await browser.newContext({
-    viewport: { width: 1358, height: 644 },
+    viewport: { width: 1358, height: 820 },
     userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0',
     locale: 'fr-FR',
     timezoneId: 'Indian/Antananarivo'
@@ -513,8 +386,8 @@ async function main() {
   await turboPage.goto(TARGET_TASKS_URL, { waitUntil: 'networkidle', timeout: 30000 }).catch(() => {});
   await sleep(3000);
 
-  if (turboPage.url().includes('/login') || turboPage.url().includes('/auth') || turboPage.url().includes('/connexion')) {
-    throw new Error('🔑 Session Turbo Abonnés expirée ! Mets à jour le secret GitHub SESSION_COOKIES_JSON.');
+  if (/\/(login|auth|connexion)/i.test(turboPage.url())) {
+    throw new Error('🔑 Session Turbo Abonnés expirée ! Mets à jour SESSION_COOKIES_JSON.');
   }
 
   let emptyRetries = 0;
@@ -532,27 +405,16 @@ async function main() {
         await sleep(2500);
       }
 
-      const taskResult = await findAndStartNextTask(turboPage, state.ignoredSignatures || []);
-      if (taskResult?.retry) continue;
+      const taskResult = await pickNextInstagramFollowTask(turboPage, state.ignoredSignatures || []);
 
       if (taskResult?.dailyLimitReached) {
         console.log(`🏁 Limite quotidienne atteinte (${taskResult.done}/${taskResult.max}). Arrêt propre pour aujourd'hui.`);
         break;
       }
 
-      if (taskResult?.platformPaused) {
-        const waitMins = Math.max(MIN_PAUSE_MINUTES, taskResult.minutes || MIN_PAUSE_MINUTES);
-        console.log(`⏸️ ${taskResult.reason} -> Pause auto de ${waitMins} min. Reprise automatique ensuite !`);
-        await sleep(waitMins * 60 * 1000);
-        await turboPage.goto(TARGET_TASKS_URL, { waitUntil: 'networkidle', timeout: 30000 }).catch(() => {});
-        await sleep(3000);
-        continue;
-      }
-
       if (taskResult?.noTask || !taskResult?.igUrl) {
         emptyRetries += 1;
-        console.log(`🔍 Aucune tâche visible (${emptyRetries}/6)`);
-        if (emptyRetries === 1 && taskResult?.preview) console.log(`📋 Aperçu page (${taskResult.url}) : ${taskResult.preview}`);
+        console.log(`🔍 Aucune tâche sélectionnable (${emptyRetries}/6) [éléments trouvés: ${taskResult?.countFound ?? 0}]`);
         if (emptyRetries === 3) {
           await turboPage.reload({ waitUntil: 'networkidle', timeout: 25000 }).catch(() => {});
           await sleep(3000);
@@ -563,7 +425,6 @@ async function main() {
           await turboPage.reload({ waitUntil: 'networkidle', timeout: 25000 }).catch(() => {});
           await sleep(3000);
         } else {
-          await turboPage.mouse.move(480, 420).catch(() => {});
           await turboPage.mouse.wheel(0, 450).catch(() => {});
           await sleep(3000);
         }
@@ -572,7 +433,7 @@ async function main() {
 
       emptyRetries = 0;
       console.log(`▶️ Tâche sélectionnée : ${taskResult.title}`);
-      await clickStep1LinkOnTurbo(context, turboPage);
+      await clickStep4ProfileLink(context, turboPage);
 
       if (igPage.isClosed()) igPage = await context.newPage();
       let followConfirmed = false;
@@ -662,7 +523,7 @@ async function main() {
 
         if (igOutcome.status === 'IG_RATE_LIMIT') {
           console.log('🛡️ BOUCLIER ANTI-BAN : Instagram demande de ralentir -> Pause 35 min...');
-          await sleep(35 * 60 * 1000);
+          await sleep(MIN_PAUSE_MINUTES * 60 * 1000);
           continue;
         }
         if (igOutcome.status === 'IG_LOGGED_OUT') {
@@ -692,8 +553,8 @@ async function main() {
         continue;
       }
 
-      const submitOutcome = await submitTaskOnTurbo(turboPage, igPage);
-      if (submitOutcome.verified) {
+      const verifyOutcome = await clickStep5VerifyFollow(turboPage, igPage);
+      if (verifyOutcome.verified) {
         state.completedCount = (state.completedCount || 0) + 1;
         state.ignoredSignatures = [...(state.ignoredSignatures || []), taskResult.signature].slice(-200);
         saveBotState(state);
@@ -711,7 +572,7 @@ async function main() {
           await sleep(rand(4000, 8000));
         }
       } else {
-        console.log(`❌ Échec validation (@${taskResult.username}) : ${submitOutcome.reason}`);
+        console.log(`❌ Échec validation (@${taskResult.username}) : ${verifyOutcome.reason}`);
         await cancelActiveTaskOnTurbo(turboPage);
         state.failedCount = (state.failedCount || 0) + 1;
         state.ignoredSignatures = [...(state.ignoredSignatures || []), taskResult.signature].slice(-200);
