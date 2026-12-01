@@ -91,21 +91,6 @@ function loadSessionCookies() {
   } else {
     throw new Error('Aucun cookie trouvé. Ajoutez le secret GitHub SESSION_COOKIES_JSON.');
   }
-
-  const secretHash = crypto.createHash('sha256').update(rawText).digest('hex');
-  const prevHash = fs.existsSync(COOKIES_HASH_FILE) ? fs.readFileSync(COOKIES_HASH_FILE, 'utf8').trim() : '';
-
-  if (secretHash === prevHash && fs.existsSync(LIVE_COOKIES_FILE)) {
-    try {
-      const live = JSON.parse(fs.readFileSync(LIVE_COOKIES_FILE, 'utf8'));
-      if (Array.isArray(live) && live.length > 0) {
-        console.log('🍪 Reprise des cookies rafraîchis depuis le relais précédent.');
-        return normalizeCookies(live);
-      }
-    } catch (_) {}
-  }
-
-  try { fs.writeFileSync(COOKIES_HASH_FILE, secretHash, 'utf8'); } catch (_) {}
   return normalizeCookies(parseMultiJsonCookies(rawText));
 }
 
@@ -210,9 +195,15 @@ async function pickNextInstagramFollowTask(page, ignoredSignatures) {
     };
   }
 
-  // Sinon, parcourir toutes les lignes "S'abonner sur Instagram" dans la liste (étape 3)
+  // Attendre jusqu'à 7s que la liste des tâches charge en AJAX
   const items = page.getByText(/S['’]abonner sur Instagram|Follow on Instagram/i);
-  const count = await items.count().catch(() => 0);
+  let count = 0;
+  const waitListStart = Date.now();
+  while (Date.now() - waitListStart < 7000) {
+    count = await items.count().catch(() => 0);
+    if (count > 0) break;
+    await sleep(500);
+  }
 
   for (let i = 0; i < count; i++) {
     const item = items.nth(i);
@@ -274,7 +265,8 @@ async function pickNextInstagramFollowTask(page, ignoredSignatures) {
     };
   }
 
-  return { noTask: true, countFound: count };
+  const preview = await page.evaluate(() => (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 220)).catch(() => '');
+  return { noTask: true, countFound: count, url: page.url(), preview };
 }
 
 // Étape 4 : Cliquer sur le lien "instagram.com/..." dans le panneau droit (pour cocher l'étape 1)
@@ -415,6 +407,7 @@ async function main() {
       if (taskResult?.noTask || !taskResult?.igUrl) {
         emptyRetries += 1;
         console.log(`🔍 Aucune tâche sélectionnable (${emptyRetries}/6) [éléments trouvés: ${taskResult?.countFound ?? 0}]`);
+        if (emptyRetries === 1) console.log(`📋 Page (${taskResult?.url || ''}) : ${taskResult?.preview || ''}`);
         if (emptyRetries === 3) {
           await turboPage.reload({ waitUntil: 'networkidle', timeout: 25000 }).catch(() => {});
           await sleep(3000);
