@@ -186,13 +186,18 @@ async function pickNextInstagramFollowTask(page, ignoredSignatures) {
   let active = await extractActiveRightTask();
   const ignoredSet = new Set((ignoredSignatures || []).map((s) => s.toLowerCase()));
 
-  if (active && !ignoredSet.has(active.igUrl.toLowerCase())) {
-    return {
-      igUrl: active.igUrl,
-      username: active.username,
-      signature: active.igUrl.toLowerCase(),
-      title: `S'abonner sur Instagram (@${active.username})`
-    };
+  if (active) {
+    if (!ignoredSet.has(active.igUrl.toLowerCase())) {
+      return {
+        igUrl: active.igUrl,
+        username: active.username,
+        signature: active.igUrl.toLowerCase(),
+        title: `S'abonner sur Instagram (@${active.username})`
+      };
+    } else {
+      await cancelActiveTaskOnTurbo(page);
+      await sleep(1000);
+    }
   }
 
   // Attendre jusqu'à 7s que la liste des tâches charge en AJAX
@@ -230,23 +235,27 @@ async function pickNextInstagramFollowTask(page, ignoredSignatures) {
     await item.click({ force: true }).catch(() => {});
     await sleep(1400);
 
-    // Attendre que le bouton "Commencer · 0,0022 €" soit prêt (non disabled) puis cliquer
+    // Attendre que le texte "prêt dans quelques secondes" disparaisse et cliquer sur "Commencer · ..." jusqu'à voir "Vérifier mon abonnement"
     const startBtn = page.locator('button, a').filter({ hasText: /^Commencer|^Start/i }).first();
-    if (await startBtn.count()) {
-      const waitReadyStart = Date.now();
-      while (Date.now() - waitReadyStart < 9000) {
+    const waitStartT0 = Date.now();
+    while (Date.now() - waitStartT0 < 12000) {
+      active = await extractActiveRightTask();
+      if (active) break;
+
+      const hasWaitMsg = await page.getByText(/pr[êe]t dans quelques secondes|ready in a few seconds/i).isVisible().catch(() => false);
+      if (await startBtn.count()) {
         const isDis = await startBtn.isDisabled().catch(() => false);
-        const txtNow = await startBtn.innerText().catch(() => '');
-        if (!isDis && !/prêt dans|ready in/i.test(txtNow)) break;
-        await sleep(350);
+        if (!isDis && !hasWaitMsg) {
+          await startBtn.scrollIntoViewIfNeeded().catch(() => {});
+          await startBtn.click({ force: true }).catch(() => {});
+          await sleep(1500);
+          active = await extractActiveRightTask();
+          if (active) break;
+        }
       }
       await sleep(600);
-      await startBtn.scrollIntoViewIfNeeded().catch(() => {});
-      await startBtn.click().catch(() => {});
-      await sleep(1800);
     }
 
-    active = await extractActiveRightTask();
     if (active) {
       return {
         igUrl: active.igUrl,
@@ -255,14 +264,8 @@ async function pickNextInstagramFollowTask(page, ignoredSignatures) {
         title: `S'abonner sur Instagram (@${active.username})`
       };
     }
-
-    // Fallback si le panneau droit n'a pas encore affiché le lien mais la tâche a bien été cliquée
-    return {
-      igUrl: `https://www.instagram.com/${info.handle}/`,
-      username: info.handle,
-      signature: candidateUrl,
-      title: `S'abonner sur Instagram (@${info.handle})`
-    };
+    // Si la tâche n'a pas pu démarrer (ex: une autre tâche bloquait ou délai), on essaie la ligne suivante
+    continue;
   }
 
   const preview = await page.evaluate(() => (document.body?.innerText || '').replace(/\s+/g, ' ').trim().slice(0, 220)).catch(() => '');
@@ -310,8 +313,20 @@ async function clickStep5VerifyFollow(page, igPage) {
     }
   }
 
-  const verifyBtn = page.locator('button, a').filter({ hasText: /Vérifier mon abonnement|Verify my follow|Confirmer/i }).first();
+  const verifyBtn = page.locator('button, a, [role="button"]').filter({ hasText: /V[ée]rifier mon abonnement|Verify my follow|V[ée]rifier|Confirmer/i }).first();
+  const waitV = Date.now();
+  while (Date.now() - waitV < 4000) {
+    if (await verifyBtn.count()) break;
+    await sleep(300);
+  }
   if (!(await verifyBtn.count())) {
+    const seenRight = await page.evaluate(() => {
+      const minX = Math.floor((window.innerWidth || 1358) * 0.55);
+      return Array.from(document.querySelectorAll('button, a, [role="button"]'))
+        .filter((e) => e.getBoundingClientRect().left >= minX)
+        .map((e) => (e.innerText || '').replace(/\s+/g, ' ').trim()).filter(Boolean).slice(0, 8);
+    }).catch(() => []);
+    console.log(`📋 Boutons visibles à droite : ${JSON.stringify(seenRight)}`);
     return { verified: false, reason: 'Bouton « Vérifier mon abonnement » introuvable' };
   }
 
