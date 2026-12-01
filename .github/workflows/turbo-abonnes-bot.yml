@@ -1,0 +1,67 @@
+name: Turbo Abonnes Stealth IG Bot (WARP)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */5 * * *'
+
+concurrency:
+  group: turbo-abonnes-mono-account
+  cancel-in-progress: false
+
+jobs:
+  run-turbo-ig-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+
+    steps:
+      - name: 1. Recuperation du code
+        uses: actions/checkout@v4
+
+      - name: 2. Installation de Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: 3. Installation de Playwright Chromium
+        run: |
+          npm install playwright
+          npx playwright install chromium
+          npx playwright install-deps chromium
+
+      - name: 4. Activation de Cloudflare WARP (Proxy SOCKS5)
+        run: |
+          curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | sudo gpg --yes --dearmor -o /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+          sudo apt-get update -qq && sudo apt-get install -y -qq cloudflare-warp
+          sudo systemctl enable --now warp-svc || true
+          sleep 3
+          warp-cli --accept-tos registration new || true
+          warp-cli --accept-tos mode proxy
+          warp-cli --accept-tos proxy port 40000
+          warp-cli --accept-tos connect
+          sleep 4
+          curl -s --proxy socks5h://127.0.0.1:40000 https://www.cloudflare.com/cdn-cgi/trace/ | grep -E "ip=|warp=" || true
+
+      - name: 5. Restauration de l'etat et des cookies rafraichis
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: turbo-abonnes-state-${{ github.run_id }}
+          restore-keys: |
+            turbo-abonnes-state-
+
+      - name: 6. Execution autonome du Bot Turbo Abonnes
+        env:
+          SESSION_COOKIES_JSON: ${{ secrets.SESSION_COOKIES_JSON }}
+          PROXY_URL: "socks5://127.0.0.1:40000"
+          MAX_RUNTIME_MINUTES: "310"
+          TZ: "Indian/Antananarivo"
+        run: node turbo_abonnes_runner.js
+
+      - name: 7. Sauvegarde de l'etat pour le prochain relais
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: turbo-abonnes-state-${{ github.run_id }}
